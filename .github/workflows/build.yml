@@ -1,0 +1,51 @@
+name: Build TestNew
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install arduino-cli
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | sh
+          echo "$PWD/bin" >> $GITHUB_PATH
+
+      - name: Setup arduino-cli core
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.11
+
+      - name: Fetch Waveshare official libraries
+        run: |
+          git clone --depth 1 https://github.com/waveshareteam/ESP32-S3-Touch-LCD-1.69.git ws_repo
+          mkdir -p libs
+          GFX_DIR=$(dirname $(dirname $(find ws_repo -iname "Arduino_GFX_Library.h" | head -n1)))
+          cp -r "$GFX_DIR" libs/
+          echo "GFX lib from: $GFX_DIR"
+
+      - name: Install libraries into sketchbook
+        run: |
+          mkdir -p ~/Arduino/libraries
+          cp -r libs/* ~/Arduino/libraries/
+
+      - name: Compile
+        run: |
+          arduino-cli compile --fqbn esp32:esp32:esp32s3:PartitionScheme=huge_app \
+            --build-property "build.flash_size=16MB" \
+            --build-property "build.psram_type=opi" \
+            --export-binaries \
+            TestNew
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TestNew-firmware
+          path: TestNew/build/esp32.esp32.esp32s3/*.bin
