@@ -1,7 +1,10 @@
 #include <Arduino_GFX_Library.h>
 #include <Wire.h>
 
-// --- Пины дисплея ---
+#define COLOR_BLACK 0x0000
+#define COLOR_WHITE 0xFFFF
+
+// ---- Пины дисплея ----
 #define TFT_DC   4
 #define TFT_CS   5
 #define TFT_SCK  6
@@ -9,40 +12,163 @@
 #define TFT_RST  8
 #define TFT_BL   15
 
-// --- Пины тача CST816T ---
+// ---- Пины тача CST816T ----
 #define TP_SDA 11
 #define TP_SCL 10
 #define TP_RST 13
 #define TP_INT 14
 #define TP_ADDR 0x15
 
-// --- Константы экрана ---
-#define SCR_W 240
-#define SCR_H 280
-
-#define COLOR_BLACK 0x0000
-#define COLOR_WHITE 0xFFFF
-
 Arduino_DataBus *bus = new Arduino_ESP32SPI(TFT_DC, TFT_CS, TFT_SCK, TFT_MOSI, -1);
-Arduino_GFX *panel = new Arduino_ST7789(bus, TFT_RST, 0, true, SCR_W, SCR_H, 0, 20, 0, 0);
-Arduino_Canvas *gfx = new Arduino_Canvas(SCR_W, SCR_H, panel);
+Arduino_GFX *panel = new Arduino_ST7789(bus, TFT_RST, 0, true, 240, 280, 0, 20, 0, 0);
+Arduino_Canvas *gfx = new Arduino_Canvas(240, 280, panel);
 
-// Тачскрин
+#define N_PARTICLES 160
+struct Particle {
+  float x, y;
+  float vx, vy;
+  uint8_t brightness;
+  uint8_t colorVariant; // 0=светлый песок, 1=янтарный, 2=тёмная охра
+  uint8_t grainSize;    // 2..4
+};
+Particle particles[N_PARTICLES];
+float targetX[N_PARTICLES];
+float targetY[N_PARTICLES];
+
 int touchX = -1, touchY = -1;
 bool touched = false;
+bool lastTouchState = false;
+int touchStartX = -1, touchStartY = -1;
+bool swipeTriggered = false;
 
-// --- Параметры песка ---
-uint8_t sandMap[SCR_W * SCR_H];
-const char* initialText = "SAND";
+enum Stage { STAGE_FORMED, STAGE_SCATTERING, STAGE_REFORMING };
+Stage stage = STAGE_FORMED;
+unsigned long stageStartTime = 0;
+float windVX = 0;
 
-// Цвета песка (палитра из 4 оттенков для реалистичности)
-uint16_t sandColors[] = {0xDEFB, 0xD67A, 0xCE59, 0xC638}; 
-#define NUM_SAND_COLORS 4
+const char* screenTexts[] = {"12:45", "247", "5"};
+const int numScreens = 3;
+int currentScreenIndex = 0;
 
 uint16_t frames = 0;
 unsigned long lastFpsTime = 0;
+int fps = 0;
 
-void generateTextTargets(const char* text);
+#define MAX_FOUND 3000
+float foundX[MAX_FOUND];
+float foundY[MAX_FOUND];
+
+void generateTextTargets(const char* text) {
+  gfx->fillScreen(COLOR_BLACK);
+  gfx->setTextColor(COLOR_WHITE);
+  gfx->setTextSize(6);
+
+  int16_t x1, y1;
+  uint16_t tw, th;
+  gfx->getTextBounds(text, 0, 0, &x1, &y1, &tw, &th);
+  int cursorX = (240 - tw) / 2 - x1;
+  int cursorY = (280 - th) / 2 - y1;
+  gfx->setCursor(cursorX, cursorY);
+  gfx->print(text);
+
+  uint16_t *fb = gfx->getFramebuffer();
+  int found = 0;
+  for (int i = 0; i < 240 * 280 && found < MAX_FOUND; i++) {
+    if (fb[i] != COLOR_BLACK) {
+      foundX[found] = i % 240;
+      foundY[found] = i / 240;
+      found++;
+    }
+  }
+
+  gfx->fillScreen(COLOR_BLACK);
+
+  if (found == 0) return;
+  for (int i = 0; i < N_PARTICLES; i++) {
+    int idx = (i * found) / N_PARTICLES;
+    targetX[i] = foundX[idx];
+    targetY[i] = foundY[idx];
+  }
+}
+
+void initParticlesAtTargets() {
+  for (int i = 0; i < N_PARTICLES; i++) {
+    particles[i].x = targetX[i];
+    particles[i].y = targetY[i];
+    particles[i].vx = 0;
+    particles[i].vy = 0;
+    particles[i].brightness = random(160, 255);
+    particles[i].colorVariant = random(0, 3);
+    particles[i].grainSize = random(2, 5);
+  }
+}
+
+bool readTouch(int &x, int &y) {
+  Wire.beginTransmission(TP_ADDR);
+  Wire.write(0x02);
+  if (Wire.endTransmission(false) != 0) return false;
+  Wire.requestFrom(TP_ADDR, 6);
+  if (Wire.available() < 6) return false;
+  uint8_t touchPoints = Wire.read();
+  uint8_t xh = Wire.read();
+  uint8_t xl = Wire.read();
+  uint8_t yh = Wire.read();
+  uint8_t yl = Wire.read();
+  if (touchPoints == 0) return false;
+  x = ((xh & 0x0F) << 8) | xl;
+  y = ((yh & 0x0F) << 8) | yl;
+  return true;
+}
+
+void plotBlend(int px, int py, uint8_t add, uint8_t variant) {
+  if (px < 0 || px >= 240 || py < 0 || py >= 280) return;
+  uint16_t *fb = gfx->getFramebuffer();
+  int idx = py * 240 + px;
+  uint16_t old = fb[idx];
+  uint8_t oldR = (old >> 11) & 0x1F;
+  uint8_t oldG = (old >> 5) & 0x3F;
+  uint8_t oldB = old & 0x1F;
+
+  uint8_t addR, addG, addB;
+  if (variant == 0) { addR = add >> 3; addG = add >> 4; addB = add >> 6; }
+  else if (variant == 1) { addR = add >> 2; addG = add >> 4; addB = add >> 7; }
+  else { addR = add >> 4; addG = add >> 5; addB = add >> 7; }
+
+  fb[idx] = (min(31, oldR + addR) << 11) | (min(63, oldG + addG) << 5) | min(31, oldB + addB);
+}
+
+void drawSandGrain(float cx, float cy, float vx, float vy, uint8_t brightness, uint8_t variant, uint8_t grainSize) {
+  float speed = sqrtf(vx * vx + vy * vy);
+  int trailLen = constrain((int)(speed * 1.5f), 0, 6);
+
+  for (int t = 0; t <= trailLen; t++) {
+    float tx = cx - vx * t * 0.4f;
+    float ty = cy - vy * t * 0.4f;
+    uint8_t fade = brightness * (trailLen - t + 1) / (trailLen + 1);
+
+    int r = grainSize;
+    for (int dy = -r; dy <= r; dy++) {
+      for (int dx = -r; dx <= r; dx++) {
+        float dist = sqrtf(dx * dx + dy * dy);
+        if (dist > r) continue;
+        float falloff = 1.0f - (dist / r);
+        uint8_t add = (uint8_t)(fade * falloff * falloff);
+        plotBlend((int)tx + dx, (int)ty + dy, add, variant);
+      }
+    }
+  }
+}
+
+void drawDustyBackground() {
+  uint16_t *fb = gfx->getFramebuffer();
+  for (int y = 0; y < 280; y++) {
+    float t = y / 280.0f;
+    uint8_t r = 3 + (uint8_t)(6 * t);
+    uint8_t g = 2 + (uint8_t)(3 * t);
+    uint16_t color = (r << 11) | ((g * 2) << 5) | 1;
+    for (int x = 0; x < 240; x++) fb[y * 240 + x] = color;
+  }
+}
 
 void setup() {
   Serial.begin(115200);
@@ -59,123 +185,96 @@ void setup() {
   digitalWrite(TP_RST, HIGH);
   delay(50);
 
-  memset(sandMap, 0, sizeof(sandMap));
-  generateTextTargets(initialText);
-  
+  generateTextTargets(screenTexts[currentScreenIndex]);
+  initParticlesAtTargets();
+  stage = STAGE_FORMED;
   lastFpsTime = millis();
-}
-
-inline void drawSandPixel(int x, int y, uint8_t variant) {
-  uint16_t baseColor = sandColors[variant % NUM_SAND_COLORS];
-  uint8_t r = (baseColor >> 11);
-  uint8_t g = (baseColor >> 5) & 0x3F;
-  uint8_t b = baseColor & 0x1F;
-
-  gfx->drawPixel(x, y, baseColor);
-  if(x > 0 && y > 0) {
-     gfx->drawPixel(x-1, y-1, ((r+4 > 31 ? 31 : r+4) << 11) | ((g+8 > 63 ? 63 : g+8) << 5) | (b+4 > 31 ? 31 : b+4));
-  }
-}
-
-bool readTouch(int &x, int &y) {
-  Wire.beginTransmission(TP_ADDR);
-  Wire.write(0x02);
-  if (Wire.endTransmission(false) != 0) return false;
-  Wire.requestFrom(TP_ADDR, 6);
-  if (Wire.available() < 6) return false;
-  uint8_t touchPoints = Wire.read();
-  if (touchPoints == 0) return false;
-  x = ((Wire.read() & 0x0F) << 8) | Wire.read();
-  y = ((Wire.read() & 0x0F) << 8) | Wire.read();
-  return true;
 }
 
 void loop() {
   touched = readTouch(touchX, touchY);
-  
-  for (int y = SCR_H - 1; y >= 0; y--) {
-    for (int x = 0; x < SCR_W; x++) {
-      int idx = y * SCR_W + x;
-      if (sandMap[idx] == 0) continue;
 
-      if (touched && abs(x - touchX) < 15 && abs(y - touchY) < 20) {
-          int pushX = (x > touchX) ? 1 : -1;
-          int nx = x + pushX;
-          if (nx >= 0 && nx < SCR_W && sandMap[y * SCR_W + nx] == 0) {
-             sandMap[y * SCR_W + nx] = sandMap[idx];
-             sandMap[idx] = 0;
-             continue;
-          }
+  if (touched && !lastTouchState) {
+    touchStartX = touchX;
+    touchStartY = touchY;
+    swipeTriggered = false;
+  }
+
+  if (touched && stage == STAGE_FORMED && !swipeTriggered) {
+    int dx = touchX - touchStartX;
+    if (abs(dx) > 35) {
+      swipeTriggered = true;
+      windVX = dx > 0 ? 3.0f : -3.0f;
+      stage = STAGE_SCATTERING;
+      stageStartTime = millis();
+    }
+  }
+  lastTouchState = touched;
+
+  drawDustyBackground();
+
+  if (stage == STAGE_SCATTERING) {
+    for (int i = 0; i < N_PARTICLES; i++) {
+      Particle &p = particles[i];
+      p.vx += windVX * 0.06f + (random(-15, 15) / 100.0f);
+      p.vy += (random(-15, 15) / 100.0f);
+      p.vx *= 0.98f;
+      p.vy *= 0.98f;
+      p.x += p.vx;
+      p.y += p.vy;
+      drawSandGrain(p.x, p.y, p.vx, p.vy, p.brightness, p.colorVariant, p.grainSize);
+    }
+    if (millis() - stageStartTime > 900) {
+      currentScreenIndex = (currentScreenIndex + 1) % numScreens;
+      generateTextTargets(screenTexts[currentScreenIndex]);
+      for (int i = 0; i < N_PARTICLES; i++) {
+        particles[i].x = windVX > 0 ? random(-40, -5) : random(245, 280);
+        particles[i].y = targetY[i] + random(-20, 20);
+        particles[i].vx = 0;
+        particles[i].vy = 0;
       }
-      
-      if (y + 1 < SCR_H) {
-        int belowIdx = (y + 1) * SCR_W + x;
-        if (sandMap[belowIdx] == 0) {
-          sandMap[belowIdx] = sandMap[idx];
-          sandMap[idx] = 0;
-          continue;
-        } else {
-          int dir = random(0, 2) ? 1 : -1; 
-          int nx = x + dir;
-          int ny = y + 1;
-          
-          if (nx >= 0 && nx < SCR_W && sandMap[ny * SCR_W + nx] == 0) {
-            sandMap[ny * SCR_W + nx] = sandMap[idx];
-            sandMap[idx] = 0;
-            continue;
-          } else {
-             int nx2 = x - dir;
-             if (nx2 >= 0 && nx2 < SCR_W && sandMap[ny * SCR_W + nx2] == 0) {
-                sandMap[ny * SCR_W + nx2] = sandMap[idx];
-                sandMap[idx] = 0;
-                continue;
-             }
-          }
-        }
-      }
+      stage = STAGE_REFORMING;
+      stageStartTime = millis();
+    }
+  } else if (stage == STAGE_REFORMING) {
+    bool allArrived = true;
+    for (int i = 0; i < N_PARTICLES; i++) {
+      Particle &p = particles[i];
+      float dx = targetX[i] - p.x;
+      float dy = targetY[i] - p.y;
+      p.vx = dx * 0.10f;
+      p.vy = dy * 0.10f;
+      p.x += p.vx;
+      p.y += p.vy;
+      if (fabsf(dx) > 1.5f || fabsf(dy) > 1.5f) allArrived = false;
+      drawSandGrain(p.x, p.y, p.vx, p.vy, p.brightness, p.colorVariant, p.grainSize);
+    }
+    if (allArrived || millis() - stageStartTime > 2500) {
+      stage = STAGE_FORMED;
+    }
+  } else {
+    for (int i = 0; i < N_PARTICLES; i++) {
+      Particle &p = particles[i];
+      p.vx = (random(-10, 10) / 100.0f) + (targetX[i] - p.x) * 0.05f;
+      p.vy = (random(-10, 10) / 100.0f) + (targetY[i] - p.y) * 0.05f;
+      p.x += p.vx;
+      p.y += p.vy;
+      drawSandGrain(p.x, p.y, p.vx, p.vy, p.brightness, p.colorVariant, p.grainSize);
     }
   }
 
-  gfx->fillScreen(COLOR_BLACK);
-  
-  for (int i = 0; i < SCR_W * SCR_H; i++) {
-    if (sandMap[i] > 0) {
-      int x = i % SCR_W;
-      int y = i / SCR_W;
-      drawSandPixel(x, y, sandMap[i]);
-    }
-  }
+  gfx->setCursor(4, 4);
+  gfx->setTextSize(1);
+  gfx->setTextColor(COLOR_WHITE);
+  gfx->print("FPS: ");
+  gfx->print(fps);
 
   gfx->flush();
 
   frames++;
   if (millis() - lastFpsTime >= 1000) {
+    fps = frames;
     frames = 0;
     lastFpsTime = millis();
   }
-}
-
-void generateTextTargets(const char* text) {
-  gfx->fillScreen(COLOR_BLACK);
-  gfx->setTextColor(COLOR_WHITE);
-  gfx->setTextSize(6);
-
-  int16_t x1, y1;
-  uint16_t tw, th;
-  gfx->getTextBounds(text, 0, 0, &x1, &y1, &tw, &th);
-  int cursorX = (SCR_W - tw) / 2 - x1;
-  int cursorY = (SCR_H - th) / 2 - y1;
-  gfx->setCursor(cursorX, cursorY);
-  gfx->print(text);
-
-  uint16_t *fb = gfx->getFramebuffer();
-  
-  for (int y = 0; y < SCR_H; y++) {
-    for (int x = 0; x < SCR_W; x++) {
-      if (fb[y * SCR_W + x] != COLOR_BLACK) {
-        sandMap[y * SCR_W + x] = random(1, 5); 
-      }
-    }
-  }
-  gfx->fillScreen(COLOR_BLACK);
 }
