@@ -1,7 +1,6 @@
 #include <Arduino_GFX_Library.h>
 #include <Wire.h>
 
-#define COLOR_BLACK 0x0000
 #define COLOR_WHITE 0xFFFF
 
 // ---- Пины дисплея ----
@@ -23,17 +22,28 @@ Arduino_DataBus *bus = new Arduino_ESP32SPI(TFT_DC, TFT_CS, TFT_SCK, TFT_MOSI, -
 Arduino_GFX *panel = new Arduino_ST7789(bus, TFT_RST, 0, true, 240, 280, 0, 20, 0, 0);
 Arduino_Canvas *gfx = new Arduino_Canvas(240, 280, panel);
 
-#define N_PARTICLES 160
+#define SCR_W 240
+#define SCR_H 280
+
+// ---- Предвычисленный градиентный фон (не пересчитывается каждый кадр) ----
+uint16_t *bgBuffer;
+
+#define N_PARTICLES 400
+#define R_MAX 3
 struct Particle {
   float x, y;
   float vx, vy;
   uint8_t brightness;
-  uint8_t colorVariant; // 0=светлый песок, 1=янтарный, 2=тёмная охра
-  uint8_t grainSize;    // 2..4
+  uint8_t colorVariant;
+  uint8_t grainSize;
+  int prevMinX, prevMaxX, prevMinY, prevMaxY; // для стирания только своей зоны
 };
 Particle particles[N_PARTICLES];
 float targetX[N_PARTICLES];
 float targetY[N_PARTICLES];
+
+// таблица затухания: index = dx*dx+dy*dy, без sqrtf в горячем цикле
+uint8_t falloffTable[R_MAX * R_MAX + 1];
 
 int touchX = -1, touchY = -1;
 bool touched = false;
@@ -58,30 +68,52 @@ int fps = 0;
 float foundX[MAX_FOUND];
 float foundY[MAX_FOUND];
 
+void initFalloffTable() {
+  for (int d2 = 0; d2 <= R_MAX * R_MAX; d2++) {
+    float dist = sqrtf((float)d2);
+    float f = 1.0f - dist / R_MAX;
+    if (f < 0) f = 0;
+    falloffTable[d2] = (uint8_t)(255 * f * f);
+  }
+}
+
+void buildGradientBackground() {
+  for (int y = 0; y < SCR_H; y++) {
+    uint8_t r = 3 + (uint8_t)(6 * (y / (float)SCR_H));
+    uint8_t g = (2 + (uint8_t)(3 * (y / (float)SCR_H))) * 2;
+    uint16_t color = (r << 11) | (g << 5) | 1;
+    for (int x = 0; x < SCR_W; x++) bgBuffer[y * SCR_W + x] = color;
+  }
+}
+
 void generateTextTargets(const char* text) {
-  gfx->fillScreen(COLOR_BLACK);
+  gfx->fillScreen(0x0000);
   gfx->setTextColor(COLOR_WHITE);
   gfx->setTextSize(6);
-
   int16_t x1, y1;
   uint16_t tw, th;
   gfx->getTextBounds(text, 0, 0, &x1, &y1, &tw, &th);
-  int cursorX = (240 - tw) / 2 - x1;
-  int cursorY = (280 - th) / 2 - y1;
+  int cursorX = (SCR_W - tw) / 2 - x1;
+  int cursorY = (SCR_H - th) / 2 - y1;
   gfx->setCursor(cursorX, cursorY);
   gfx->print(text);
 
   uint16_t *fb = gfx->getFramebuffer();
   int found = 0;
-  for (int i = 0; i < 240 * 280 && found < MAX_FOUND; i++) {
-    if (fb[i] != COLOR_BLACK) {
-      foundX[found] = i % 240;
-      foundY[found] = i / 240;
-      found++;
+  // только контур символа (сосед — чёрный) — даёт чёткий, ажурный силуэт
+  for (int y = 1; y < SCR_H - 1 && found < MAX_FOUND; y++) {
+    for (int x = 1; x < SCR_W - 1 && found < MAX_FOUND; x++) {
+      int idx = y * SCR_W + x;
+      if (fb[idx] == 0x0000) continue;
+      bool isEdge = fb[idx - 1] == 0x0000 || fb[idx + 1] == 0x0000 ||
+                    fb[idx - SCR_W] == 0x0000 || fb[idx + SCR_W] == 0x0000;
+      if (isEdge) {
+        foundX[found] = x;
+        foundY[found] = y;
+        found++;
+      }
     }
   }
-
-  gfx->fillScreen(COLOR_BLACK);
 
   if (found == 0) return;
   for (int i = 0; i < N_PARTICLES; i++) {
@@ -97,9 +129,11 @@ void initParticlesAtTargets() {
     particles[i].y = targetY[i];
     particles[i].vx = 0;
     particles[i].vy = 0;
-    particles[i].brightness = random(160, 255);
+    particles[i].brightness = random(180, 255);
     particles[i].colorVariant = random(0, 3);
-    particles[i].grainSize = random(2, 5);
+    particles[i].grainSize = random(1, R_MAX + 1);
+    particles[i].prevMinX = particles[i].prevMaxX = (int)particles[i].x;
+    particles[i].prevMinY = particles[i].prevMaxY = (int)particles[i].y;
   }
 }
 
@@ -120,65 +154,81 @@ bool readTouch(int &x, int &y) {
   return true;
 }
 
-void plotBlend(int px, int py, uint8_t add, uint8_t variant) {
-  if (px < 0 || px >= 240 || py < 0 || py >= 280) return;
-  uint16_t *fb = gfx->getFramebuffer();
-  int idx = py * 240 + px;
+inline void plotBlendFast(uint16_t *fb, int px, int py, uint8_t add, uint8_t variant) {
+  if ((unsigned)px >= SCR_W || (unsigned)py >= SCR_H) return;
+  int idx = py * SCR_W + px;
   uint16_t old = fb[idx];
-  uint8_t oldR = (old >> 11) & 0x1F;
-  uint8_t oldG = (old >> 5) & 0x3F;
-  uint8_t oldB = old & 0x1F;
+  int oldR = (old >> 11) & 0x1F;
+  int oldG = (old >> 5) & 0x3F;
+  int oldB = old & 0x1F;
 
-  uint8_t addR, addG, addB;
+  int addR, addG, addB;
   if (variant == 0) { addR = add >> 3; addG = add >> 4; addB = add >> 6; }
   else if (variant == 1) { addR = add >> 2; addG = add >> 4; addB = add >> 7; }
   else { addR = add >> 4; addG = add >> 5; addB = add >> 7; }
 
-  fb[idx] = (min(31, oldR + addR) << 11) | (min(63, oldG + addG) << 5) | min(31, oldB + addB);
+  int nR = oldR + addR; if (nR > 31) nR = 31;
+  int nG = oldG + addG; if (nG > 63) nG = 63;
+  int nB = oldB + addB; if (nB > 31) nB = 31;
+  fb[idx] = (nR << 11) | (nG << 5) | nB;
 }
 
-void drawSandGrain(float cx, float cy, float vx, float vy, uint8_t brightness, uint8_t variant, uint8_t grainSize) {
-  float speed = sqrtf(vx * vx + vy * vy);
-  int trailLen = constrain((int)(speed * 1.5f), 0, 6);
+// стираем только прямоугольник, где реально рисовали в прошлом кадре
+void eraseBox(uint16_t *fb, int minX, int maxX, int minY, int maxY) {
+  minX = max(0, minX); maxX = min(SCR_W - 1, maxX);
+  minY = max(0, minY); maxY = min(SCR_H - 1, maxY);
+  for (int y = minY; y <= maxY; y++) {
+    memcpy(&fb[y * SCR_W + minX], &bgBuffer[y * SCR_W + minX], (maxX - minX + 1) * 2);
+  }
+}
+
+void drawSandGrain(Particle &p) {
+  uint16_t *fb = gfx->getFramebuffer();
+  float speed = sqrtf(p.vx * p.vx + p.vy * p.vy);
+  int trailLen = constrain((int)(speed * 1.2f), 0, 4);
+  int r = p.grainSize;
+  int rr = r * r;
+
+  int minX = SCR_W, maxX = 0, minY = SCR_H, maxY = 0;
 
   for (int t = 0; t <= trailLen; t++) {
-    float tx = cx - vx * t * 0.4f;
-    float ty = cy - vy * t * 0.4f;
-    uint8_t fade = brightness * (trailLen - t + 1) / (trailLen + 1);
+    int tx = (int)(p.x - p.vx * t * 0.4f);
+    int ty = (int)(p.y - p.vy * t * 0.4f);
+    uint8_t fade = p.brightness * (trailLen - t + 1) / (trailLen + 1);
 
-    int r = grainSize;
     for (int dy = -r; dy <= r; dy++) {
       for (int dx = -r; dx <= r; dx++) {
-        float dist = sqrtf(dx * dx + dy * dy);
-        if (dist > r) continue;
-        float falloff = 1.0f - (dist / r);
-        uint8_t add = (uint8_t)(fade * falloff * falloff);
-        plotBlend((int)tx + dx, (int)ty + dy, add, variant);
+        int d2 = dx * dx + dy * dy;
+        if (d2 > rr) continue;
+        uint8_t f = falloffTable[min(d2, R_MAX * R_MAX)];
+        uint8_t add = (uint8_t)(((uint16_t)fade * f) >> 8);
+        plotBlendFast(fb, tx + dx, ty + dy, add, p.colorVariant);
       }
     }
+    minX = min(minX, tx - r); maxX = max(maxX, tx + r);
+    minY = min(minY, ty - r); maxY = max(maxY, ty + r);
   }
-}
 
-void drawDustyBackground() {
-  uint16_t *fb = gfx->getFramebuffer();
-  for (int y = 0; y < 280; y++) {
-    float t = y / 280.0f;
-    uint8_t r = 3 + (uint8_t)(6 * t);
-    uint8_t g = 2 + (uint8_t)(3 * t);
-    uint16_t color = (r << 11) | ((g * 2) << 5) | 1;
-    for (int x = 0; x < 240; x++) fb[y * 240 + x] = color;
-  }
+  p.prevMinX = minX; p.prevMaxX = maxX;
+  p.prevMinY = minY; p.prevMaxY = maxY;
 }
 
 void setup() {
+  setCpuFrequencyMhz(240); // максимальная частота CPU ESP32-S3
   Serial.begin(115200);
+
   pinMode(TFT_BL, OUTPUT);
   digitalWrite(TFT_BL, HIGH);
 
-  gfx->begin();
-  gfx->fillScreen(COLOR_BLACK);
+  gfx->begin(80000000); // максимальный SPI-клок для дисплея; если пойдут артефакты — снизь до 40000000
+  gfx->fillScreen(0x0000);
+
+  bgBuffer = (uint16_t*)heap_caps_malloc(SCR_W * SCR_H * 2, MALLOC_CAP_SPIRAM);
+  buildGradientBackground();
+  initFalloffTable();
 
   Wire.begin(TP_SDA, TP_SCL);
+  Wire.setClock(400000); // быстрый I2C для тача
   pinMode(TP_RST, OUTPUT);
   digitalWrite(TP_RST, LOW);
   delay(10);
@@ -187,6 +237,10 @@ void setup() {
 
   generateTextTargets(screenTexts[currentScreenIndex]);
   initParticlesAtTargets();
+
+  // первичная заливка канваса фоном
+  memcpy(gfx->getFramebuffer(), bgBuffer, SCR_W * SCR_H * 2);
+
   stage = STAGE_FORMED;
   lastFpsTime = millis();
 }
@@ -199,7 +253,6 @@ void loop() {
     touchStartY = touchY;
     swipeTriggered = false;
   }
-
   if (touched && stage == STAGE_FORMED && !swipeTriggered) {
     int dx = touchX - touchStartX;
     if (abs(dx) > 35) {
@@ -211,7 +264,13 @@ void loop() {
   }
   lastTouchState = touched;
 
-  drawDustyBackground();
+  uint16_t *fb = gfx->getFramebuffer();
+
+  // стираем только зоны, где были частицы в прошлом кадре — не весь экран
+  for (int i = 0; i < N_PARTICLES; i++) {
+    Particle &p = particles[i];
+    eraseBox(fb, p.prevMinX, p.prevMaxX, p.prevMinY, p.prevMaxY);
+  }
 
   if (stage == STAGE_SCATTERING) {
     for (int i = 0; i < N_PARTICLES; i++) {
@@ -222,11 +281,13 @@ void loop() {
       p.vy *= 0.98f;
       p.x += p.vx;
       p.y += p.vy;
-      drawSandGrain(p.x, p.y, p.vx, p.vy, p.brightness, p.colorVariant, p.grainSize);
+      drawSandGrain(p);
     }
     if (millis() - stageStartTime > 900) {
       currentScreenIndex = (currentScreenIndex + 1) % numScreens;
       generateTextTargets(screenTexts[currentScreenIndex]);
+      // после generateTextTargets fb перезаписан текстом-сканером — восстановим фон
+      memcpy(gfx->getFramebuffer(), bgBuffer, SCR_W * SCR_H * 2);
       for (int i = 0; i < N_PARTICLES; i++) {
         particles[i].x = windVX > 0 ? random(-40, -5) : random(245, 280);
         particles[i].y = targetY[i] + random(-20, 20);
@@ -247,27 +308,19 @@ void loop() {
       p.x += p.vx;
       p.y += p.vy;
       if (fabsf(dx) > 1.5f || fabsf(dy) > 1.5f) allArrived = false;
-      drawSandGrain(p.x, p.y, p.vx, p.vy, p.brightness, p.colorVariant, p.grainSize);
+      drawSandGrain(p);
     }
-    if (allArrived || millis() - stageStartTime > 2500) {
-      stage = STAGE_FORMED;
-    }
+    if (allArrived || millis() - stageStartTime > 2500) stage = STAGE_FORMED;
   } else {
     for (int i = 0; i < N_PARTICLES; i++) {
       Particle &p = particles[i];
       p.vx = (random(-10, 10) / 100.0f) + (targetX[i] - p.x) * 0.05f;
-      p.vy = (random(-10, 10) / 100.0f) + (targetY[i] - p.y) * 0.05f;
+      p.vy = (random(-10, 10) / 100.0f) + (targetY[i] - p.y) * 0.05f + 0.02f;
       p.x += p.vx;
       p.y += p.vy;
-      drawSandGrain(p.x, p.y, p.vx, p.vy, p.brightness, p.colorVariant, p.grainSize);
+      drawSandGrain(p);
     }
   }
-
-  gfx->setCursor(4, 4);
-  gfx->setTextSize(1);
-  gfx->setTextColor(COLOR_WHITE);
-  gfx->print("FPS: ");
-  gfx->print(fps);
 
   gfx->flush();
 
@@ -276,5 +329,6 @@ void loop() {
     fps = frames;
     frames = 0;
     lastFpsTime = millis();
+    Serial.printf("FPS: %d\n", fps); // смотри в Serial Monitor, счётчик на экране убран ради чистоты картинки
   }
 }
